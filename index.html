@@ -8,10 +8,10 @@
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0e0e10" media="(prefers-color-scheme: dark)">
 <title>Electricity</title>
-<!-- Smart plugs on the phone (metering only, no switching). Source: hub/web/plugs/index.html; published copy:
+<!-- Smart plugs on the phone (metering; the only switching is the e-bike charge stop, Hilmar 2026-12-14). Source: hub/web/plugs/index.html; published copy:
      github.com/hgzech/electricity (GitHub Pages, hgzech.github.io/electricity).
      Reads /plugs on the Europe database (hgzech-home), written by the hub app hub/apps/plug-phone; writes only
-     /plugs/settings (prices, reduced hours) and /plugs/names (rules: hub/firebase/database.rules.json).
+     /plugs/settings (prices, reduced hours), /plugs/charge (charge stop) and /plugs/names (rules: hub/firebase/database.rules.json).
      ?preview opens a design preview with sample data and a "Simulate" menu (no sign-in, nothing read or written). -->
 
 <!-- ===================== LOOK (colours, sizes, layout) — change freely, no logic here ===================== -->
@@ -117,6 +117,19 @@
   .proj .l { font-size: 15px; color: var(--text-2); }
   .proj .v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
+  /* charge stop */
+  #charge { margin-top: 18px; padding: 14px; border-radius: 14px; background: var(--card); }
+  #charge.closed { padding: 0; background: none; }
+  #chgHead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  #chgHead b { font-size: 17px; }
+  #chgState { font-size: 15px; color: var(--text-2); }
+  #chgState.on { color: var(--ok); font-weight: 600; }
+  #chgInfo { margin: 6px 0 10px; font-size: 15px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+  #chgInfo:empty { display: none; }
+  #chgErr { margin: 6px 0 10px; font-size: 14px; color: var(--bad); }
+  #chgErr:empty { display: none; }
+  #charge .pillbtn { margin-bottom: 6px; }
+
   /* settings */
   #settings { margin-top: 12px; padding: 14px; border-radius: 14px; background: var(--card); }
   #settings h2 { margin: 0 0 10px; font-size: 17px; }
@@ -197,6 +210,21 @@
       <p class="hint">Nothing is kept while a plug isn't assigned. Moved it to something else? Start a new average. (It also starts again by itself when the plug was unreachable.) A plug pulled out of the wall can't report that: for about 5 minutes the page keeps showing its last value, then it says the plug isn't reachable.</p>
     </div>
 
+    <div id="charge" hidden>
+      <button type="button" class="link" id="chgOpen">Charge stop…</button>
+      <div id="chgBody">
+        <div id="chgHead"><b>Charge stop</b><span id="chgState"></span></div>
+        <div id="chgErr" role="alert"></div>
+        <div id="chgInfo"></div>
+        <div id="chgForm" class="f2">
+          <label class="fld"><span>Stop below, % of peak</span><input id="chgDrop" inputmode="numeric" placeholder="90"></label>
+          <label class="fld"><span>At most, hours</span><input id="chgMax" inputmode="decimal" placeholder="8"></label>
+        </div>
+        <button id="chgBtn" class="pillbtn" type="button">Charge with auto-stop</button>
+        <p class="hint" id="chgHint">Switches the plug on, then off once the charger's power has fallen below that share of its peak for 2 minutes (the charger tapering off, roughly 80–90 % full), after the maximum time, or if nothing is charging. Runs on the hub, so the phone can be off.</p>
+      </div>
+    </div>
+
     <div id="history">
     <div class="pills" role="group" aria-label="Time range">
       <button data-r="day" aria-pressed="true">Day</button><button data-r="week" aria-pressed="false">Week</button><button data-r="month" aria-pressed="false">Month</button><button data-r="year" aria-pressed="false">Year</button>
@@ -250,6 +278,8 @@ let connected = null, everConnected = false, denied = false, sim = "ok";
 // picked: one bar tapped (date or month key) or null = the whole period.
 let range = "day", anchor = null, picked = null;
 let fb = null;                         // Firebase handles (not used in preview)
+// charge stop: charge {plug: last command {armed, drop, max_h, at}}, chargest {plug: the hub's answer and session}
+let charge = {}, chargest = {}, chgOpen = false, chgTap = 0;
 let watchRaw = () => {};               // (device, date) -> make sure that day's readings load (live / preview)
 
 // ---------------------------------------------------------------- helpers
@@ -408,6 +438,7 @@ function renderPlug(n) {
   if (restartAt && Date.now() - restartAt > 30000) restartAt = null;
   $("restart").disabled = !!restartAt || denied;
   $("restart").textContent = restartAt ? "Starting…" : "Start new average";
+  renderCharge(n, L);
   const avg = restartAt ? null : L && typeof L.avg === "number" ? L.avg : null;
   $("overall").hidden = avg == null;
   if (avg != null) {
@@ -439,6 +470,7 @@ function render() {
     : gone ? (w != null ? `Last reading ${Math.round(w)} W at ${hhmm(L.ts)}` : "")
     : L.on === false ? `Plug ${plug} off` : L.on === true ? `Plug ${plug} on` : "";
   renderMenu();
+  renderCharge(plug, L);
 
   // overall estimate: every day measured so far
   const ov = monthAt(sumDays(Object.keys(plugDays())), AVG_MONTH), f = firstDay();
@@ -650,6 +682,73 @@ for (const b of document.querySelectorAll(".pills button")) b.onclick = () => {
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 setInterval(render, 5000);
+
+// ---------------------------------------------------------------- charge stop (e-bike)
+// The page writes one command per plug (charge/<plug>); the hub answers in chargest/<plug> (cmd_at = the command's
+// time). No answer within 15 s: say so clearly, nothing was switched.
+const ago = (ms) => { const d = new Date(ms), t = midnight(now()); return (d < t ? dayName(d) + " " : "") + hhmm(ms); };
+function renderCharge(plug, L) {
+  const box = $("charge");
+  box.hidden = !plug || denied;
+  if (box.hidden) return;
+  const C = charge[plug] || null, S = chargest[plug] || {};
+  const answered = C && typeof C.at === "number" && S.cmd_at === C.at;
+  const pending = C && !answered && (now() - (C.at || 0) < 15000 || Date.now() - chgTap < 15000);
+  const charging = S.state === "charging";
+  let err = "";
+  if (C && answered && S.cmd_ok === false) err = S.cmd_err || "The hub couldn't do it.";
+  else if (C && !answered && !pending) err = `The hub didn't answer the last ${C.armed ? "start" : "cancel"} (${hhmm(C.at)}), so nothing was switched.`;
+  if (charging && S.stop_err) err = S.stop_err;
+  const recent = !charging && S.end && now() - S.end < 12 * 3600000;
+  const open = chgOpen || charging || pending || !!err || recent;
+  box.className = open ? "" : "closed";
+  $("chgOpen").hidden = open; $("chgBody").hidden = !open;
+  if (!open) return;
+  const st = $("chgState");
+  st.textContent = pending ? "Switching…" : charging ? "Charging" : S.state === "stopped" ? "Stopped" : S.state === "cancelled" ? "Off" : "";
+  st.className = charging && !pending ? "on" : "";
+  $("chgErr").textContent = err;
+  let info = "";
+  if (charging) {
+    const pk = S.peak || 0, mins = Math.max(0, Math.round((now() - S.since) / 60000));
+    info = `Since ${hhmm(S.since)} (${mins < 60 ? mins + " min" : Math.floor(mins / 60) + " h " + (mins % 60) + " min"}) · ${Math.round(S.wh || 0)} Wh` +
+           (pk >= 20 ? ` · peak ${Math.round(pk)} W, stops below ${Math.round(pk * (S.drop || 90) / 100)} W` : " · learning the charger's peak") +
+           ` · at most ${S.max_h || 8} h`;
+  } else if (S.end && (S.state === "stopped" || S.state === "cancelled")) {
+    info = `${S.state === "stopped" ? "Stopped" : "Cancelled"} ${ago(S.end)}: ${S.reason || ""} ${Math.round(S.wh || 0)} Wh charged` +
+           (S.peak >= 20 ? `, peak ${Math.round(S.peak)} W.` : ".");
+  }
+  $("chgInfo").textContent = info;
+  $("chgForm").hidden = charging; $("chgHint").hidden = charging;
+  if (document.activeElement !== $("chgDrop") && !$("chgDrop").value) $("chgDrop").value = S.drop || 90;
+  if (document.activeElement !== $("chgMax") && !$("chgMax").value) $("chgMax").value = S.max_h || 8;
+  const down = !hubUp() || phoneOffline() || (L && L.online === false);
+  const b = $("chgBtn");
+  b.textContent = pending ? "Switching…" : charging ? "Cancel auto-stop" : "Charge with auto-stop";
+  b.disabled = pending || down;
+  b.dataset.plug = plug; b.dataset.arm = String(!charging);
+}
+$("chgOpen").onclick = () => { chgOpen = true; render(); };
+$("chgBtn").onclick = async () => {
+  const plug = $("chgBtn").dataset.plug, armed = $("chgBtn").dataset.arm === "true";
+  const drop = Number($("chgDrop").value.trim()), maxH = Number($("chgMax").value.trim().replace(",", "."));
+  if (armed && !(Number.isInteger(drop) && drop >= 50 && drop <= 98)) return $("chgErr").textContent = "Enter a percentage from 50 to 98";
+  if (armed && !(maxH >= 0.5 && maxH <= 24)) return $("chgErr").textContent = "Enter hours from 0.5 to 24";
+  const rec = armed ? { armed, drop, max_h: maxH } : { armed };
+  chgTap = Date.now(); chgOpen = true;
+  if (PREVIEW) {
+    const at = Date.now(); charge[plug] = { ...rec, at }; render();
+    setTimeout(() => {
+      chargest[plug] = armed ? { cmd_at: at, cmd_ok: true, state: "charging", since: Date.now(), drop, max_h: maxH, peak: 0, wh: 0 }
+                             : { ...chargest[plug], cmd_at: at, cmd_ok: true, state: "cancelled", end: Date.now(), reason: "Auto-stop cancelled. The plug stays on." };
+      render();
+    }, 1200);
+    return;
+  }
+  try { await fb.set(fb.ref(fb.db, "plugs/charge/" + plug), { ...rec, by: fb.auth.currentUser.uid, at: fb.serverTimestamp() }); }
+  catch (err) { chgTap = 0; $("chgErr").textContent = `Couldn't send (${err.code || err.message})`; }
+  render();
+};
 
 // ---------------------------------------------------------------- device menu (tap the name)
 const CHECK = '<svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>';
@@ -879,6 +978,7 @@ async function startLive() {
     if (rawUnsub) rawUnsub();
     rawUnsub = null; rawKey = null;
     devices = {}; assign = {}; live = {}; raw = {}; days = {}; settings = null; heartbeat = null; denied = false;
+    charge = {}; chargest = {};
     $("signin-box").hidden = !!u; $("app").hidden = !u;
     if (!u) return;
     const on = (path, fn) => unsubs.push(Dbm.onValue(Dbm.ref(db, "plugs/" + path), s => { fn(s.val()); render(); }, no));
@@ -890,6 +990,8 @@ async function startLive() {
     on("live", v => live = obj(v));
     on("days", v => days = v || {});
     on("settings", v => settings = v);
+    on("charge", v => charge = obj(v));
+    on("chargest", v => chargest = obj(v));
   });
 }
 
