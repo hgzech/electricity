@@ -129,6 +129,11 @@
   #chgErr { margin: 6px 0 10px; font-size: 14px; color: var(--bad); }
   #chgErr:empty { display: none; }
   #charge .pillbtn { margin-bottom: 6px; }
+  #chgLog { margin-top: 10px; font-size: 14px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+  #chgLog:empty { display: none; }
+  #chgLog h4 { margin: 0 0 4px; font-size: 13px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; }
+  #chgLog div { padding: 3px 0; }
+  #chgLog .flag { color: var(--warn); }
 
   /* settings */
   #settings { margin-top: 12px; padding: 14px; border-radius: 14px; background: var(--card); }
@@ -228,6 +233,7 @@
           </div>
         </div>
         <button id="chgBtn" class="pillbtn" type="button">Charge with auto-stop</button>
+        <div id="chgLog"></div>
         <p class="hint" id="chgHint">Switches the plug on, then off once the battery should be at the “Stop at” level (worked out from the energy charged, about 4 Wh per %). Backups: when the charger's power, averaged over 15 minutes, falls below that share of its peak (it tapers off when nearly full), after the maximum time, or if nothing is charging. Runs on the hub, so the phone can be off.</p>
       </div>
     </div>
@@ -287,7 +293,7 @@ let range = "day", anchor = null, picked = null;
 let fb = null;                         // Firebase handles (not used in preview)
 // charge stop: charge {plug: last command {armed, drop, max_h, at}}, chargest {plug: the hub's answer and session}
 let charge = {}, chargest = {}, chgOpen = false, chgTap = 0;
-let bike = null, chgSocTyped = false;  // bike: the alarm's last battery reading {soc, at}; typed: the field was edited
+let bike = null, chgSocTyped = false, chargelog = {};  // bike: the alarm's last battery reading {soc, at}; typed: the field was edited
 const BIKE_FRESH_MS = 7 * 3600000;     // an alarm reading counts this long (Hilmar 2026-12-16)
 const bikeFresh = () => bike && typeof bike.soc === "number" && now() - bike.at < BIKE_FRESH_MS ? bike : null;
 let watchRaw = () => {};               // (device, date) -> make sure that day's readings load (live / preview)
@@ -730,6 +736,22 @@ function renderCharge(plug, L) {
            (S.peak >= 20 ? `, peak ${Math.round(S.peak)} W.` : ".");
   }
   $("chgInfo").textContent = info;
+  // calibration: the last charges with a start %, and the alarm's first reading after each
+  const L5 = Object.values(chargelog || {}).filter(e => e && e.since).sort((a, b) => b.since - a.since).slice(0, 5);
+  const box2 = $("chgLog");
+  box2.replaceChildren();
+  if (L5.length) {
+    const h = document.createElement("h4"); h.textContent = "Last charges"; box2.append(h);
+    for (const e of L5) {
+      const d = new Date(e.since), row = document.createElement("div");
+      const head = `${d.getDate()} ${MONTHS[d.getMonth()]}: ${e.soc} → ${e.charged != null ? e.charged + " %" : "?"}` +
+                   (e.target ? ` (target ${e.target} %)` : "") + `, ${Math.round(e.wh || 0)} Wh`;
+      row.textContent = head + (e.whpp != null ? ` = ${e.whpp} Wh per %` : e.charged == null ? " · waiting for the alarm's reading" : "") +
+                        (e.flag ? ` · ${e.flag}` : "");
+      if (e.flag) row.className = "flag";
+      box2.append(row);
+    }
+  }
   $("chgForm").hidden = charging; $("chgHint").hidden = charging;
   const B = bikeFresh();
   if (!chgSocTyped && document.activeElement !== $("chgSoc")) $("chgSoc").value = B ? B.soc : "";
@@ -950,6 +972,8 @@ function startPreview() {
     settings = { price_normal: 0.2, price_reduced: 0.13, reduced_summer: DEFAULT_HOURS.summer, reduced_winter: DEFAULT_HOURS.winter };
     heartbeat = Date.now() - 5000; connected = true; everConnected = true;
     bike = { soc: 23, at: Date.now() - 40 * 60000 };
+    chargelog = { a: { since: Date.now() - 2 * 86400000, end: Date.now() - 2 * 86400000 + 3 * 3600000, soc: 30, target: 80, wh: 207, charged: 79, whpp: 4.22 },
+                  b: { since: Date.now() - 5 * 86400000, end: Date.now() - 5 * 86400000 + 2 * 3600000, soc: 45, target: 80, wh: 150, charged: 90, whpp: 3.33, flag: "measured more than 3 days after the stop" } };
   };
   base();
   $("sim").onchange = () => {
@@ -1003,7 +1027,7 @@ async function startLive() {
     if (rawUnsub) rawUnsub();
     rawUnsub = null; rawKey = null;
     devices = {}; assign = {}; live = {}; raw = {}; days = {}; settings = null; heartbeat = null; denied = false;
-    charge = {}; chargest = {}; bike = null;
+    charge = {}; chargest = {}; bike = null; chargelog = {};
     $("signin-box").hidden = !!u; $("app").hidden = !u;
     if (!u) return;
     const on = (path, fn) => unsubs.push(Dbm.onValue(Dbm.ref(db, "plugs/" + path), s => { fn(s.val()); render(); }, no));
@@ -1018,6 +1042,7 @@ async function startLive() {
     on("charge", v => charge = obj(v));
     on("chargest", v => chargest = obj(v));
     on("bike", v => bike = v);
+    on("chargelog", v => chargelog = v || {});
   });
 }
 
