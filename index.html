@@ -228,13 +228,13 @@
           </div>
           <p class="hint" id="chgSocNote"></p>
           <div class="f2">
-            <label class="fld"><span>Backup: below, % of peak</span><input id="chgDrop" inputmode="numeric" placeholder="90"></label>
             <label class="fld"><span>Backup: at most, hours</span><input id="chgMax" inputmode="decimal" placeholder="8"></label>
           </div>
         </div>
         <button id="chgBtn" class="pillbtn" type="button">Charge with auto-stop</button>
+        <button id="chgCancel" class="pillbtn" type="button" hidden>Cancel auto-stop</button>
         <div id="chgLog"></div>
-        <p class="hint" id="chgHint">Switches the plug on, then off once the battery should be at the “Stop at” level (worked out from the energy charged, about 4 Wh per %). Backups: when the charger's power, averaged over 15 minutes, falls below that share of its peak (it tapers off when nearly full), after the maximum time, or if nothing is charging. Runs on the hub, so the phone can be off.</p>
+        <p class="hint" id="chgHint">Switches the plug off once the battery should be at the “Stop at” level, worked out from the energy charged (about 4 Wh per %), or after the maximum time. With the plug set to the e-bike this starts by itself when the charger starts drawing power, using the alarm's reading. Runs on the hub, so the phone can be off.</p>
       </div>
     </div>
 
@@ -726,14 +726,16 @@ function renderCharge(plug, L) {
   $("chgErr").textContent = err;
   let info = "";
   if (charging) {
-    const pk = S.peak || 0, mins = Math.max(0, Math.round((now() - S.since) / 60000));
-    info = `Since ${hhmm(S.since)} (${mins < 60 ? mins + " min" : Math.floor(mins / 60) + " h " + (mins % 60) + " min"}) · ${Math.round(S.wh || 0)} Wh` +
-           (S.budget ? ` of ${S.budget} Wh (${S.soc} % → ${S.target} %)` : "") +
-           (pk >= 20 ? ` · peak ${Math.round(pk)} W, stops below ${Math.round(pk * (S.drop || 90) / 100)} W` : " · learning the charger's peak") +
-           ` · at most ${S.max_h || 8} h`;
+    const mins = Math.max(0, Math.round((now() - S.since) / 60000)), wh = S.wh || 0;
+    // finish estimate: Wh still to go at the current rate (15-min average; 78 W, the charger's usual draw, until known)
+    const rate = S.w > 20 ? S.w : 78, capEnd = S.since + (S.max_h || 8) * 3600000;
+    const eta = S.budget ? Math.min(now() + Math.max(S.budget - wh, 0) / rate * 3600000, capEnd) : capEnd;
+    info = (S.auto ? "Started by itself · " : "") +
+           `Since ${hhmm(S.since)} (${mins < 60 ? mins + " min" : Math.floor(mins / 60) + " h " + (mins % 60) + " min"}) · ${Math.round(wh)} Wh` +
+           (S.budget ? ` of ${S.budget} Wh (${S.soc} % → ${S.target} %) · done about ${hhmm(eta)}`
+                     : ` · no battery % yet, so it charges until ${hhmm(capEnd)} (the time cap). Enter the % below to stop earlier.`);
   } else if (S.end && (S.state === "stopped" || S.state === "cancelled")) {
-    info = `${S.state === "stopped" ? "Stopped" : "Cancelled"} ${ago(S.end)}: ${S.reason || ""} ${Math.round(S.wh || 0)} Wh charged` +
-           (S.peak >= 20 ? `, peak ${Math.round(S.peak)} W.` : ".");
+    info = `${S.state === "stopped" ? "Stopped" : "Cancelled"} ${ago(S.end)}: ${S.reason || ""} ${Math.round(S.wh || 0)} Wh charged.`;
   }
   $("chgInfo").textContent = info;
   // calibration: the last charges with a start %, and the alarm's first reading after each
@@ -752,39 +754,40 @@ function renderCharge(plug, L) {
       box2.append(row);
     }
   }
-  $("chgForm").hidden = charging; $("chgHint").hidden = charging;
+  const setting = charging && !S.budget;                 // running without a %: it can still be given one
+  $("chgForm").hidden = charging && !setting; $("chgHint").hidden = charging;
   const B = bikeFresh();
   if (!chgSocTyped && document.activeElement !== $("chgSoc")) $("chgSoc").value = B ? B.soc : "";
   $("chgSocNote").textContent = chgSocTyped ? "Typed in." : B ? `From the alarm, ${ago(B.at)}.`
     : `No alarm reading in the last 7 hours${bike && bike.at ? ` (last: ${bike.soc} % ${ago(bike.at)})` : ""}. Type it in.`;
   if (document.activeElement !== $("chgTarget") && !$("chgTarget").value) $("chgTarget").value = S.target || 80;
-  if (document.activeElement !== $("chgDrop") && !$("chgDrop").value) $("chgDrop").value = S.drop || 90;
   if (document.activeElement !== $("chgMax") && !$("chgMax").value) $("chgMax").value = S.max_h || 8;
   const down = !hubUp() || phoneOffline() || (L && L.online === false);
   const b = $("chgBtn");
-  b.textContent = pending ? "Switching…" : charging ? "Cancel auto-stop" : "Charge with auto-stop";
+  b.textContent = pending ? "Switching…" : setting ? "Set stop" : charging ? "Cancel auto-stop" : "Charge with auto-stop";
   b.disabled = pending || down;
-  b.dataset.plug = plug; b.dataset.arm = String(!charging);
+  b.dataset.plug = plug; b.dataset.arm = String(!charging || setting);
+  $("chgCancel").hidden = !setting || pending; $("chgCancel").disabled = down;
 }
 $("chgOpen").onclick = () => { chgOpen = true; render(); };
 $("chgSoc").addEventListener("input", () => { chgSocTyped = $("chgSoc").value.trim() !== ""; $("chgErr").textContent = ""; });
+$("chgCancel").onclick = () => { $("chgBtn").dataset.arm = "false"; $("chgBtn").onclick(); };
 $("chgBtn").onclick = async () => {
   const plug = $("chgBtn").dataset.plug, armed = $("chgBtn").dataset.arm === "true";
-  const drop = Number($("chgDrop").value.trim()), maxH = Number($("chgMax").value.trim().replace(",", "."));
+  const maxH = Number($("chgMax").value.trim().replace(",", "."));
   const soc = Number($("chgSoc").value.trim()), target = Number($("chgTarget").value.trim());
   if (armed && ($("chgSoc").value.trim() === "" || !(Number.isInteger(soc) && soc >= 0 && soc <= 100))) return $("chgErr").textContent = "Enter the battery's charge now, 0 to 100 %";
   if (armed && !(Number.isInteger(target) && target >= 10 && target <= 100)) return $("chgErr").textContent = "Enter a stop level from 10 to 100 %";
   if (armed && soc >= target) return $("chgErr").textContent = `The battery is already at ${soc} %`;
-  if (armed && !(Number.isInteger(drop) && drop >= 50 && drop <= 98)) return $("chgErr").textContent = "Enter a percentage from 50 to 98";
   if (armed && !(maxH >= 0.5 && maxH <= 24)) return $("chgErr").textContent = "Enter hours from 0.5 to 24";
   const src = chgSocTyped ? "manual" : "alarm";
-  const rec = armed ? { armed, drop, max_h: maxH, target, soc, src } : { armed };
+  const rec = armed ? { armed, max_h: maxH, target, soc, src } : { armed };
   if (armed) chgSocTyped = false;
   chgTap = Date.now(); chgOpen = true;
   if (PREVIEW) {
     const at = Date.now(); charge[plug] = { ...rec, at }; render();
     setTimeout(() => {
-      chargest[plug] = armed ? { cmd_at: at, cmd_ok: true, state: "charging", since: Date.now(), drop, max_h: maxH, peak: 0, wh: 0,
+      chargest[plug] = armed ? { cmd_at: at, cmd_ok: true, state: "charging", since: Date.now(), max_h: maxH, wh: 0,
                                  target, soc, budget: Math.round((target - soc) * 4.1) }
                              : { ...chargest[plug], cmd_at: at, cmd_ok: true, state: "cancelled", end: Date.now(), reason: "Auto-stop cancelled. The plug stays on." };
       render();
