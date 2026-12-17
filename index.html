@@ -730,12 +730,13 @@ function renderCharge(plug, L) {
     // finish estimate: Wh still to go at the current rate (15-min average; 78 W, the charger's usual draw, until known)
     const rate = S.w > 20 ? S.w : 78, capEnd = S.since + (S.max_h || 8) * 3600000;
     const eta = S.budget ? Math.min(now() + Math.max(S.budget - wh, 0) / rate * 3600000, capEnd) : capEnd;
-    info = (S.auto ? "Started by itself · " : "") +
+    info = (typeof S.est === "number" ? `≈ ${S.est} % now · ` : "") + (S.auto ? "Started by itself · " : "") +
            `Since ${hhmm(S.since)} (${mins < 60 ? mins + " min" : Math.floor(mins / 60) + " h " + (mins % 60) + " min"}) · ${Math.round(wh)} Wh` +
-           (S.budget ? ` of ${S.budget} Wh (${S.soc} % → ${S.target} %) · done about ${hhmm(eta)}`
+           (S.budget ? ` of ${S.budget} Wh (${Math.round(S.soc)} % → ${S.target} %) · done about ${hhmm(eta)}`
                      : ` · no battery % yet, so it charges until ${hhmm(capEnd)} (the time cap). Enter the % below to stop earlier.`);
   } else if (S.end && (S.state === "stopped" || S.state === "cancelled")) {
-    info = `${S.state === "stopped" ? "Stopped" : "Cancelled"} ${ago(S.end)}: ${S.reason || ""} ${Math.round(S.wh || 0)} Wh charged.`;
+    info = `${S.state === "stopped" ? "Stopped" : "Cancelled"} ${ago(S.end)}: ${S.reason || ""} ${Math.round(S.wh || 0)} Wh charged` +
+           (typeof S.est === "number" ? `, ≈ ${S.est} % then.` : ".");
   }
   $("chgInfo").textContent = info;
   // calibration: the last charges with a start %, and the alarm's first reading after each
@@ -757,9 +758,12 @@ function renderCharge(plug, L) {
   const setting = charging && !S.budget;                 // running without a %: it can still be given one
   $("chgForm").hidden = charging && !setting; $("chgHint").hidden = charging;
   if (chgSocTyped && S.end && S.end > chgTypedAt + offset) chgSocTyped = false;   // a typed % is kept until its charge ends
-  const B = bikeFresh();
+  // battery now: the newer of the alarm's reading and the estimate at the end of the last charge (both < 7 h old)
+  let B = bikeFresh(), estd = false;
+  if (!charging && typeof S.est === "number" && S.end && now() - S.end < BIKE_FRESH_MS && (!B || S.end > B.at)) { B = { soc: S.est, at: S.end }; estd = true; }
+  if (charging && typeof S.est === "number") { B = { soc: S.est, at: now() }; estd = true; }
   if (!chgSocTyped && document.activeElement !== $("chgSoc")) $("chgSoc").value = B ? B.soc : "";
-  $("chgSocNote").textContent = chgSocTyped ? "Typed in." : B ? `From the alarm, ${ago(B.at)}.`
+  $("chgSocNote").textContent = chgSocTyped ? "Typed in." : B ? (estd ? `Estimated from the energy charged, ${ago(B.at)}.` : `From the alarm, ${ago(B.at)}.`)
     : `No alarm reading in the last 7 hours${bike && bike.at ? ` (last: ${bike.soc} % ${ago(bike.at)})` : ""}. Type it in.`;
   if (document.activeElement !== $("chgTarget") && !$("chgTarget").value) $("chgTarget").value = S.target || 80;
   if (document.activeElement !== $("chgMax") && !$("chgMax").value) $("chgMax").value = S.max_h || 8;
