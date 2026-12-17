@@ -293,7 +293,7 @@ let range = "day", anchor = null, picked = null;
 let fb = null;                         // Firebase handles (not used in preview)
 // charge stop: charge {plug: last command {armed, drop, max_h, at}}, chargest {plug: the hub's answer and session}
 let charge = {}, chargest = {}, chgOpen = false, chgTap = 0;
-let bike = null, chgSocTyped = false, chargelog = {};  // bike: the alarm's last battery reading {soc, at}; typed: the field was edited
+let bike = null, chgSocTyped = false, chgTypedAt = 0, chargelog = {};  // bike: the alarm's last battery reading {soc, at}; typed: the field was edited
 const BIKE_FRESH_MS = 7 * 3600000;     // an alarm reading counts this long (Hilmar 2026-12-16)
 const bikeFresh = () => bike && typeof bike.soc === "number" && now() - bike.at < BIKE_FRESH_MS ? bike : null;
 let watchRaw = () => {};               // (device, date) -> make sure that day's readings load (live / preview)
@@ -756,6 +756,7 @@ function renderCharge(plug, L) {
   }
   const setting = charging && !S.budget;                 // running without a %: it can still be given one
   $("chgForm").hidden = charging && !setting; $("chgHint").hidden = charging;
+  if (chgSocTyped && S.end && S.end > chgTypedAt + offset) chgSocTyped = false;   // a typed % is kept until its charge ends
   const B = bikeFresh();
   if (!chgSocTyped && document.activeElement !== $("chgSoc")) $("chgSoc").value = B ? B.soc : "";
   $("chgSocNote").textContent = chgSocTyped ? "Typed in." : B ? `From the alarm, ${ago(B.at)}.`
@@ -770,7 +771,7 @@ function renderCharge(plug, L) {
   $("chgCancel").hidden = !setting || pending; $("chgCancel").disabled = down;
 }
 $("chgOpen").onclick = () => { chgOpen = true; render(); };
-$("chgSoc").addEventListener("input", () => { chgSocTyped = $("chgSoc").value.trim() !== ""; $("chgErr").textContent = ""; });
+$("chgSoc").addEventListener("input", () => { chgSocTyped = $("chgSoc").value.trim() !== ""; chgTypedAt = Date.now(); $("chgErr").textContent = ""; });
 $("chgCancel").onclick = () => { $("chgBtn").dataset.arm = "false"; $("chgBtn").onclick(); };
 $("chgBtn").onclick = async () => {
   const plug = $("chgBtn").dataset.plug, armed = $("chgBtn").dataset.arm === "true";
@@ -782,7 +783,6 @@ $("chgBtn").onclick = async () => {
   if (armed && !(maxH >= 0.5 && maxH <= 24)) return $("chgErr").textContent = "Enter hours from 0.5 to 24";
   const src = chgSocTyped ? "manual" : "alarm";
   const rec = armed ? { armed, max_h: maxH, target, soc, src } : { armed };
-  if (armed) chgSocTyped = false;
   chgTap = Date.now(); chgOpen = true;
   if (PREVIEW) {
     const at = Date.now(); charge[plug] = { ...rec, at }; render();
